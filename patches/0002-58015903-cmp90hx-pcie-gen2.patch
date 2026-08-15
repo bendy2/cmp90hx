@@ -1,0 +1,429 @@
+diff --git a/kernel-open/nvidia/nv.c b/kernel-open/nvidia/nv.c
+index 385a0df..500bc7a 100644
+--- a/kernel-open/nvidia/nv.c
++++ b/kernel-open/nvidia/nv.c
+@@ -66,6 +66,10 @@
+ 
+ #include <linux/firmware.h>
+ #include <linux/cdev.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/pci.h>
++#include <uapi/linux/pci_regs.h>
+ 
+ #include <sound/core.h>             /* HDA struct snd_card */
+ 
+@@ -1323,6 +1327,101 @@ nv_schedule_uvm_resume_p2p(NvU8 *pUuid)
+ #endif
+ }
+ 
++/*
++ * CMP 90HX PCIe Gen2 late retrain. The CMP90HX bootstrap opens the XVE
++ * PLMs and writes the Gen2 link knobs during the SEC2 V67 window, but the
++ * actual link retraining has to be triggered from the host after the stock
++ * driver rebinds. This re-applies the BAR0 link knobs and asks the upstream
++ * bridge to retrain, polling up to 2 s for a Gen2 link. Ported from the
++ * 170HX nv.c retrain path (amoghmunikote/cmpunlocker Gen2 branch).
++ */
++static void
++nv_cmp90hx_retrain_gen2(nv_state_t *nv)
++{
++    nv_linux_state_t *nvl = NV_GET_NVL_FROM_NV_STATE(nv);
++    struct pci_dev *gpu = nvl->pci_dev;
++    struct pci_dev *upstream;
++    void __iomem *bar0;
++    u16 gpu_ctl2, upstream_ctl2, upstream_ctl, link_status = 0;
++    u32 cya0, link_config;
++    int ret, attempt;
++
++    if ((gpu == NULL) || (gpu->device != 0x220d))
++        return;
++
++    upstream = pci_upstream_bridge(gpu);
++    if (upstream == NULL)
++    {
++        NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
++                      "CMP90HX Gen2: no upstream PCIe bridge; skipping link retrain\n");
++        return;
++    }
++    bar0 = ioremap(pci_resource_start(gpu, 0), 0x90000);
++    if (bar0 == NULL)
++    {
++        NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
++                      "CMP90HX Gen2: cannot map BAR0; skipping link retrain\n");
++        return;
++    }
++    /* Re-apply the Gen2 link knobs in case the bus reset cleared them. */
++    cya0 = readl(bar0 + 0x8c2c0);
++    writel(cya0 & ~(1U << 2), bar0 + 0x8c2c0);
++    link_config = readl(bar0 + 0x8c040);
++    writel((link_config & ~0x000c0000U) | (2U << 18), bar0 + 0x8c040);
++    writel(0x00000006U, bar0 + 0x8872c);
++    (void)readl(bar0 + 0x8872c);
++    iounmap(bar0);
++    msleep(50);
++
++    /* Target Gen2 on both the GPU and the upstream bridge. */
++    ret = pcie_capability_read_word(gpu, PCI_EXP_LNKCTL2, &gpu_ctl2);
++    if (ret)
++        goto capability_error;
++    ret = pcie_capability_read_word(upstream, PCI_EXP_LNKCTL2, &upstream_ctl2);
++    if (ret)
++        goto capability_error;
++    gpu_ctl2 = (gpu_ctl2 & ~PCI_EXP_LNKCTL2_TLS) | PCI_EXP_LNKCTL2_TLS_5_0GT;
++    upstream_ctl2 = (upstream_ctl2 & ~PCI_EXP_LNKCTL2_TLS) | PCI_EXP_LNKCTL2_TLS_5_0GT;
++    ret = pcie_capability_write_word(gpu, PCI_EXP_LNKCTL2, gpu_ctl2);
++    if (ret)
++        goto capability_error;
++    ret = pcie_capability_write_word(upstream, PCI_EXP_LNKCTL2, upstream_ctl2);
++    if (ret)
++        goto capability_error;
++
++    /* Trigger link retrain from the upstream bridge. */
++    ret = pcie_capability_read_word(upstream, PCI_EXP_LNKCTL, &upstream_ctl);
++    if (ret)
++        goto capability_error;
++    ret = pcie_capability_write_word(upstream, PCI_EXP_LNKCTL,
++                                     upstream_ctl | PCI_EXP_LNKCTL_RL);
++    if (ret)
++        goto capability_error;
++
++    for (attempt = 0; attempt < 20; attempt++)
++    {
++        msleep(100);
++        ret = pcie_capability_read_word(gpu, PCI_EXP_LNKSTA, &link_status);
++        if (!ret &&
++            ((link_status & PCI_EXP_LNKSTA_CLS) >= PCI_EXP_LNKSTA_CLS_5_0GB))
++        {
++            NV_DEV_PRINTF(NV_DBG_INFO, nv,
++                          "CMP90HX Gen2: PCIe link trained to Gen%u\n",
++                          (link_status & PCI_EXP_LNKSTA_CLS) >> 4);
++            return;
++        }
++    }
++
++    NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
++                  "CMP90HX Gen2: PCIe retrain completed without Gen2 link (status=0x%04x, ret=%d)\n",
++                  link_status, ret);
++    return;
++
++capability_error:
++    NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
++                  "CMP90HX Gen2: PCIe capability access failed (%d); skipping link retrain\n", ret);
++}
++
+ /*
+  * Brings up the device on the first file open. Assumes nvl->ldata_lock is held.
+  */
+@@ -1511,6 +1610,14 @@ static int nv_start_device(nv_state_t *nv, nvidia_stack_t *sp)
+      */
+     rm_unref_dynamic_power(sp, nv, NV_DYNAMIC_PM_FINE);
+ 
++    /*
++     * CMP 90HX: now that the stock driver has rebound after the bus reset,
++     * force the PCIe link to retrain to Gen2. The Gen2 link knobs were
++     * programmed during the SEC2 V67 bootstrap; this triggers the actual
++     * retrain from the host side.
++     */
++    nv_cmp90hx_retrain_gen2(nv);
++
+     return 0;
+ 
+ failed_release_irq:
+diff --git a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
+index 9cf2f50..fcc6091 100644
+--- a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
++++ b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
+@@ -104,6 +104,10 @@
+ #define CMP90HX_FEAT_OVR_PLM                   0x00823804U
+ #define CMP90HX_FEAT_OVR_SM_SPD                0x0082381CU
+ #define CMP90HX_FEAT_OVR_SM_SPD_1              0x00823820U
++/* PCIe Gen2 registers (GA102, ported from 170HX Gen2 sequence) */
++#define CMP90HX_PCIE_LINK_CTRL_2_ADDR          0x000880A8U
++#define CMP90HX_PCIE_PL_LINK_RATE_ADDR         0x0008C1C0U
++#define CMP90HX_PCIE_XVE_OVR_ADDR              0x0008872CU
+ 
+ static NvBool
+ _kgspCmp90hxEnabled(OBJGPU *pGpu)
+@@ -116,6 +120,10 @@ static NV_STATUS _kgspCmp90hxRefillOpenPlmPayload(OBJGPU *pGpu,
+     KernelGsp *pKernelGsp);
+ static NV_STATUS _kgspCmp90hxRestoreStockSignature(OBJGPU *pGpu,
+     KernelGsp *pKernelGsp);
++static NV_STATUS _kgspCmp90hxRefillSinglePlmPayload(OBJGPU *pGpu,
++    KernelGsp *pKernelGsp, NvU32 writeAddr, NvU32 writeValue);
++static void _kgspCmp90hxApplyPcieGen2Overrides(OBJGPU *pGpu,
++    KernelGsp *pKernelGsp, NvU32 wpr2Lo, NvU32 wpr2Hi);
+ 
+ NV_STATUS kgspCmp90hxApplyComputeOverrides(OBJGPU *pGpu,
+     KernelGsp *pKernelGsp, NvU64 booterLoadArgs);
+@@ -4880,10 +4888,270 @@ kgspCmp90hxApplyComputeOverrides
+     NV_PRINTF(LEVEL_ERROR,
+         "CMP90HX: compute selectors enabled PLM=0x%08x SS0=0x%08x SS1=0x%08x\\n",
+         plm, ss0, ss1);
++
++    /*
++     * PCIe Gen2 unlock: open the XVE/XP3G/OPTB PLMs via the same SEC2
++     * V67 mechanism, then program the Gen2 link registers. Ported from
++     * amoghmunikote/cmpunlocker Gen2 branch (170HX GA100), adapted to
++     * the CMP90HX parameterised single-PLM payload refill.
++     */
++    _kgspCmp90hxApplyPcieGen2Overrides(pGpu, pKernelGsp, wpr2Lo, wpr2Hi);
++
+     /* The bootstrap module intentionally stops here; systemd performs FLR. */
+     return NV_ERR_INVALID_STATE;
+ }
+ 
++/*
++ * Parameterised signature-payload refill: writes the SEC2 V67 payload so
++ * that the next Booter Load opens (or sets) the single PLM/register at
++ * @writeAddr to @writeValue.  The payload layout is identical to the
++ * existing _kgspCmp90hxFillOpenPlmPayload except that the value (at
++ * offset 0xf948) and the addr (at offset 0xf960) are caller-supplied.
++ * The value->addr spacing of 0x18 matches the 170HX payload and the
++ * verified CMP90HX compute unlock.
++ */
++static void
++_kgspCmp90hxFillSinglePlmPayload
++(
++    NvU8 *pSignatureVa,
++    NvU64 signatureSize,
++    NvU32 writeAddr,
++    NvU32 writeValue
++)
++{
++    NvU64 i;
++
++    for (i = 0; i + sizeof(NvU32) <= signatureSize; i += sizeof(NvU32))
++        _kgspCmp90hxPutU32(pSignatureVa, (NvU32)i,
++            CMP90HX_SIGNATURE_FILL_DWORD);
++
++    _kgspCmp90hxPutU32(pSignatureVa, 0x1100, 0x00000007U);
++    _kgspCmp90hxPutU32(pSignatureVa, 0xf948, writeValue);
++    _kgspCmp90hxPutU32(pSignatureVa, 0xf950, 0x00000d44U);
++    _kgspCmp90hxPutU32(pSignatureVa, 0xf960, writeAddr);
++    _kgspCmp90hxPutU32(pSignatureVa, 0xf968, 0x00001fceU);
++    _kgspCmp90hxPutU32(pSignatureVa, 0xf974, 0x00000000U);
++    _kgspCmp90hxPutU32(pSignatureVa, 0xf97c, 0x00001101U);
++    _kgspCmp90hxPutU32(pSignatureVa, 0xf980, 0x000084c8U);
++    _kgspCmp90hxPutU32(pSignatureVa, 0xf984, 0x00008e18U);
++    _kgspCmp90hxPutU32(pSignatureVa, 0xf98c, 0x000084c8U);
++    _kgspCmp90hxPutU32(pSignatureVa, 0xf990, 0x00000000U);
++    _kgspCmp90hxPutU32(pSignatureVa, 0xf998, 0x00001fceU);
++    _kgspCmp90hxPutU32(pSignatureVa, 0xf9a4, 0x0000ffbcU);
++    _kgspCmp90hxPutU32(pSignatureVa, 0xf9ac, 0x00005789U);
++    _kgspCmp90hxPutU32(pSignatureVa, 0xf9bc, 0x00000d44U);
++    _kgspCmp90hxPutU32(pSignatureVa, 0xf9cc, 0x00000003U);
++    _kgspCmp90hxPutU32(pSignatureVa, 0xf9d4, 0x00001fceU);
++    _kgspCmp90hxPutU32(pSignatureVa, 0xf9e8, 0x00000d52U);
++    _kgspCmp90hxPutU32(pSignatureVa, 0xf9ec, 0x000081eeU);
++}
++
++static NV_STATUS
++_kgspCmp90hxRefillSinglePlmPayload
++(
++    OBJGPU *pGpu,
++    KernelGsp *pKernelGsp,
++    NvU32 writeAddr,
++    NvU32 writeValue
++)
++{
++    NvU8 *pSignatureVa;
++
++    if (pKernelGsp->pSignatureMemdesc == NULL)
++        return NV_ERR_INVALID_STATE;
++
++    pSignatureVa = memdescMapInternal(pGpu, pKernelGsp->pSignatureMemdesc,
++        TRANSFER_FLAGS_NONE);
++    if (pSignatureVa == NULL)
++        return NV_ERR_INSUFFICIENT_RESOURCES;
++
++    _kgspCmp90hxFillSinglePlmPayload(pSignatureVa,
++        memdescGetSize(pKernelGsp->pSignatureMemdesc), writeAddr, writeValue);
++    memdescUnmapInternal(pGpu, pKernelGsp->pSignatureMemdesc, 0);
++    memdescFlushCpuCaches(pGpu, pKernelGsp->pSignatureMemdesc);
++
++    if (pKernelGsp->pWprMeta != NULL)
++    {
++        pKernelGsp->pWprMeta->sysmemAddrOfSignature =
++            memdescGetPhysAddr(pKernelGsp->pSignatureMemdesc, AT_GPU, 0);
++        pKernelGsp->pWprMeta->sizeOfSignature =
++            memdescGetSize(pKernelGsp->pSignatureMemdesc);
++    }
++    if (pKernelGsp->pWprMetaDescriptor != NULL)
++        memdescFlushCpuCaches(pGpu, pKernelGsp->pWprMetaDescriptor);
++
++    return NV_OK;
++}
++
++/* Open one PLM-protected register via SEC2 Booter Load, retrying once. */
++static NV_STATUS
++_kgspCmp90hxBooterOpenRegister
++(
++    OBJGPU *pGpu,
++    KernelGsp *pKernelGsp,
++    NvU32 wpr2Lo,
++    NvU32 wpr2Hi,
++    NvU32 addr,
++    NvU32 value,
++    NvU64 booterLoadArgs
++)
++{
++    NV_STATUS status;
++    NvU32 attempt;
++    NvBool wrote = NV_FALSE;
++
++    for (attempt = 0; attempt < 2 && !wrote; attempt++)
++    {
++        GPU_REG_WR32(pGpu, 0x001fa824U, wpr2Lo);
++        GPU_REG_WR32(pGpu, 0x001fa828U, wpr2Hi);
++
++        status = _kgspCmp90hxRefillSinglePlmPayload(pGpu, pKernelGsp, addr, value);
++        if (status != NV_OK)
++            continue;
++
++        status = kgspExecuteBooterLoad_HAL(pGpu, pKernelGsp, booterLoadArgs);
++        if (GPU_REG_RD32(pGpu, addr) == value)
++            wrote = NV_TRUE;
++
++        NV_PRINTF(LEVEL_ERROR,
++            "CMP90HX Gen2: booter %s(0x%x)=0x%08x attempt=%u status=0x%x rd=0x%08x\\n",
++            wrote ? "OK" : "try", addr, value, attempt, status,
++            GPU_REG_RD32(pGpu, addr));
++    }
++
++    return wrote ? NV_OK : NV_ERR_INVALID_STATE;
++}
++
++/*
++ * PCIe Gen2 override sequence.  Two phases:
++ *   1. SEC2 Booter opens the XVE/XP3G/OPTB/FEAT PLMs and writes the
++ *      XP3G override + PRIV_MISC_1 Gen2-enable bits (PLM-protected, must
++ *      go through Booter).
++ *   2. Host BAR0 writes the remaining link knobs (CYA_0 DIS_G2 clear,
++ *      LINK_CONFIG_0 MAX_RATE=Gen2, PL_LINK_RATE, XVE_OVR retrain).
++ * Non-fatal: a failed single register is logged but does not abort the
++ * compute unlock that already succeeded above.
++ */
++static void
++_kgspCmp90hxApplyPcieGen2Overrides
++(
++    OBJGPU *pGpu,
++    KernelGsp *pKernelGsp,
++    NvU32 wpr2Lo,
++    NvU32 wpr2Hi
++)
++{
++    static const struct { NvU32 addr; NvU32 value; const char *name; } plmTable[] = {
++        { 0x0008E1B0U, 0xFFFFFFFFU, "XP3G_PLM"    },
++        { 0x0008E1B4U, 0xFFFFFFFFU, "XP3G_PLM4"   },
++        { 0x0008E1B8U, 0xFFFFFFFFU, "XP3G_PLM8"   },
++        { 0x0008E1BCU, 0xFFFFFFFFU, "XP3G_PLMC"   },
++        { 0x00088FE8U, 0xFFFFFFFFU, "XVE_D0"      },
++        { 0x00088FECU, 0xFFFFFFFFU, "XVE_D4"      },
++        { 0x00088FF0U, 0xFFFFFFFFU, "XVE_D8"      },
++        { 0x008200D0U, 0xFFFFFFFFU, "OPTB_D0"     },
++        { 0x008200D4U, 0xFFFFFFFFU, "OPTB_D4"     },
++        { 0x008200D8U, 0xFFFFFFFFU, "OPTB_D8"     },
++        { 0x008200DCU, 0xFFFFFFFFU, "OPTB_DC"     },
++        { 0x008200E0U, 0xFFFFFFFFU, "OPTB_E0"     },
++        { 0x008200E4U, 0xFFFFFFFFU, "OPTB_E4"     },
++        { 0x008200E8U, 0xFFFFFFFFU, "OPTB_E8"     },
++        { 0x008200ECU, 0xFFFFFFFFU, "OPTB_EC"     },
++        { 0x008200F0U, 0xFFFFFFFFU, "OPTB_F0"     },
++        { 0x008200F4U, 0xFFFFFFFFU, "OPTB_F4"     },
++        { 0x00823800U, 0xFFFFFFFFU, "FEAT_OVR_ECC_PLM" },
++        { 0x0082057CU, 0x00000000U, "OPT_GEN23"   },
++        { 0x0008E120U, 0x00000000U, "XP3G_VAL0"   },
++        { 0x0008E110U, 0x00000001U, "XP3G_OVR0"   },
++        { 0x0008E12CU, 0x00200000U, "XP3G_VAL3"   },
++        { 0x0008E11CU, 0x00000004U, "XP3G_OVR3"   },
++    };
++    NvU64 booterLoadArgs;
++    NvU32 i;
++    NvU32 v;
++
++    /* Reuse the WPR meta descriptor physical address as Booter Load args. */
++    booterLoadArgs = memdescGetPhysAddr(pKernelGsp->pWprMetaDescriptor, AT_GPU, 0);
++
++    NV_PRINTF(LEVEL_ERROR, "CMP90HX Gen2: starting PLM-open sequence\\n");
++
++    /* Phase 1a: open PLMs / write overrides via SEC2 Booter. */
++    for (i = 0; i < (sizeof(plmTable) / sizeof(plmTable[0])); i++)
++    {
++        NV_STATUS s = _kgspCmp90hxBooterOpenRegister(pGpu, pKernelGsp,
++            wpr2Lo, wpr2Hi, plmTable[i].addr, plmTable[i].value,
++            booterLoadArgs);
++        if (s != NV_OK)
++        {
++            /*
++             * 170HX observed OPT_GEN23 and VSEC_DEVICE failing this way
++             * while Gen2 still came up; log and continue rather than abort.
++             */
++            NV_PRINTF(LEVEL_ERROR,
++                "CMP90HX Gen2: %s(0x%x) did not stick (non-fatal)\\n",
++                plmTable[i].name, plmTable[i].addr);
++        }
++    }
++
++    /* Phase 1b: PRIV_MISC_1 Gen2 enable bits (bits 11,13 set; 12,14 cleared). */
++    {
++        NvU32 misc1 = GPU_REG_RD32(pGpu, 0x0008841CU);
++        NvU32 misc1Want = (misc1 | ((1U << 11) | (1U << 13)))
++                          & ~((1U << 12) | (1U << 14));
++        NV_STATUS s = _kgspCmp90hxBooterOpenRegister(pGpu, pKernelGsp,
++            wpr2Lo, wpr2Hi, 0x0008841CU, misc1Want, booterLoadArgs);
++        NV_PRINTF(LEVEL_ERROR,
++            "CMP90HX Gen2: PRIV_MISC_1 want=0x%08x got=0x%08x status=0x%x\\n",
++            misc1Want, GPU_REG_RD32(pGpu, 0x0008841CU), s);
++    }
++
++    /* Phase 1c: VSEC_DEVICE enable bit 0 (advertise device capability). */
++    {
++        NvU32 vd = GPU_REG_RD32(pGpu, 0x0008860CU);
++        _kgspCmp90hxBooterOpenRegister(pGpu, pKernelGsp, wpr2Lo, wpr2Hi,
++            0x0008860CU, vd | (1U << 0), booterLoadArgs);
++    }
++
++    GPU_REG_WR32(pGpu, 0x001fa824U, wpr2Lo);
++    GPU_REG_WR32(pGpu, 0x001fa828U, wpr2Hi);
++
++    /* Phase 2: host-side link knobs (PLM window now open). */
++    {
++        NvU32 hier = GPU_REG_RD32(pGpu, 0x00088610U);
++        hier = (hier & ~(1U << 12)) | (1U << 0);
++        GPU_REG_WR32(pGpu, 0x00088610U, hier);
++    }
++
++    /* LINK_CTRL_2: target speed Gen2 (0x2), target link speed mask 0xF. */
++    v = GPU_REG_RD32(pGpu, CMP90HX_PCIE_LINK_CTRL_2_ADDR);
++    v = (v & ~0x0000000FU) | 0x00000002U;
++    v = (v & ~0x000F0000U) | 0x000F0000U;
++    GPU_REG_WR32(pGpu, CMP90HX_PCIE_LINK_CTRL_2_ADDR, v);
++
++    /* CYA_0: clear DIS_G2 (bit 2). */
++    v = GPU_REG_RD32(pGpu, 0x0008C2C0U);
++    v = v & ~(1U << 2);
++    GPU_REG_WR32(pGpu, 0x0008C2C0U, v);
++    NV_PRINTF(LEVEL_ERROR, "CMP90HX Gen2: CYA_0=0x%08x (bit2=%u)\\n",
++        GPU_REG_RD32(pGpu, 0x0008C2C0U),
++        (GPU_REG_RD32(pGpu, 0x0008C2C0U) >> 2) & 1U);
++
++    /* LINK_CONFIG_0: MAX_RATE = Gen2 (bits[19:18] = 0x2). */
++    v = GPU_REG_RD32(pGpu, 0x0008C040U);
++    v = (v & ~0x000C0000U) | (0x2U << 18);
++    GPU_REG_WR32(pGpu, 0x0008C040U, v);
++    NV_PRINTF(LEVEL_ERROR, "CMP90HX Gen2: LINK_CONFIG_0=0x%08x\\n",
++        GPU_REG_RD32(pGpu, 0x0008C040U));
++
++    /* PL_LINK_RATE and XVE_OVR trigger (same values as 170HX). */
++    GPU_REG_WR32(pGpu, CMP90HX_PCIE_PL_LINK_RATE_ADDR, 0x00240036U);
++    GPU_REG_WR32(pGpu, CMP90HX_PCIE_XVE_OVR_ADDR, 0x00000006U);
++    NV_PRINTF(LEVEL_ERROR, "CMP90HX Gen2: PL_LINK_RATE=0x%08x XVE_OVR=0x%08x\\n",
++        GPU_REG_RD32(pGpu, CMP90HX_PCIE_PL_LINK_RATE_ADDR),
++        GPU_REG_RD32(pGpu, CMP90HX_PCIE_XVE_OVR_ADDR));
++    NV_PRINTF(LEVEL_ERROR, "CMP90HX Gen2: PLM-open + link-config done\\n");
++}
++
+ static NV_STATUS
+ _kgspCreateSignatureMemdesc
+ (

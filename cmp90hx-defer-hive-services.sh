@@ -8,6 +8,11 @@ readonly batch="${CMP90_BATCH_SCRIPT:-${work}/cmp90hx-batch.sh}"
 readonly status="${CMP90_DEFER_STATUS_FILE:-/run/cmp90hx-persistent.status}"
 readonly min_boot_seconds="${CMP90_MIN_BOOT_SECONDS:-0}"
 readonly -a deferred_units=(hive.service os-core.service)
+# Units that may hold an nvidia_drm fd under nvidia_drm.modeset=1 and must be
+# stopped before the V67 bootstrap can unload the nvidia module chain. These are
+# NOT restored by us; systemd restarts display-manager / plymouth-quit on its
+# own once cmp90hx-persistent.service completes.
+readonly -a drm_holder_units=(display-manager.service plymouth-quit.service)
 declare -a restore_units=()
 
 log() {
@@ -111,5 +116,23 @@ for unit in "${deferred_units[@]}"; do
 done
 
 trap restore_services EXIT HUP INT TERM
+
+# Under nvidia_drm.modeset=1, plymouth and the display manager open the DRM
+# device and pin nvidia_drm, which blocks the module unload the selector write
+# needs. Stop them here (systemd will restart display-manager afterwards
+# because cmp90hx-persistent.service runs Before=display-manager.service).
+for unit in "${drm_holder_units[@]}"; do
+    unit_exists "${unit}" || continue
+    if systemctl is-active --quiet "${unit}"; then
+        log "stopping DRM holder ${unit} for nvidia module unload"
+        systemctl stop "${unit}" 2>/dev/null || \
+            log "WARN could not stop ${unit}; unload may fail"
+    fi
+done
+
+# Tear down any stray process still holding /dev/nvidia* or /dev/dri/* so that
+# modprobe -r nvidia_drm can succeed. plymouthd in particular sometimes lingers.
+pkill -x plymouthd 2>/dev/null || true
+
 preflight_stock_driver || exit 1
 "${batch}"

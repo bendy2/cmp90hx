@@ -4,6 +4,14 @@ After=local-fs.target systemd-modules-load.service
 Before=multi-user.target graphical.target display-manager.service hive.service os-core.service hivex.service hive-watchdog.service nvidia-persistenced.service
 Conflicts=display-manager.service
 
+# With nvidia_drm.modeset=1, the DRM device is opened by plymouth (boot splash)
+# and by the display stack as soon as they start. Both hold nvidia_drm and block
+# the module unload that the V67 selector write requires. Force ordering so the
+# bootstrap runs strictly before either can grab the device.
+After=plymouth-start.service
+Before=plymouth-quit.service
+Conflicts=plymouth-quit.service
+
 [Service]
 Type=oneshot
 Environment=CMP90_MIN_BOOT_SECONDS=15
