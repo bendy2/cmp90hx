@@ -37,6 +37,8 @@
 5. 重新加载未改动的原始 NVIDIA 驱动，确认所有目标卡恢复在线；
 6. 无论批处理成功还是失败，恢复之前暂停的 HiveOS 服务。
 
+桌面发行版上，显示管理器**不会**被排序在本服务之后：图形界面按系统正常时序启动，引导自解锁在后台并行执行，`systemctl restart display-manager` 也不会被解锁卡住。`defer` 脚本在批处理前会等待已启用的显示管理器稳定（上限 `CMP90_DM_WAIT_SECONDS`，默认 30 秒），然后以真实的模块卸载操作为判据释放 nvidia 模块链：显示走核显或其他非 NVIDIA 显卡时（CMP90HX 无显示输出，常见配置）桌面全程不受影响、也不会被停止；只有当显示管理器实际占用 NVIDIA 设备（例如显示器接在同机的其他 NVIDIA 卡上）时才会被临时停止，并在批处理结束后自动恢复。解锁完成前请勿在卡上启动 CUDA / GPU 负载。
+
 正常运行时不会用候选驱动覆盖发行版或 DKMS 的 `nvidia.ko`。安装程序会备份原始模块到：
 
 ```text
@@ -140,6 +142,7 @@ sudo reboot
 
 - 支持任意数量的匹配 CMP90HX，但所有卡必须使用相同的 NVIDIA Open `580.159.03` 驱动环境；
 - 支持 HiveOS 和非 HiveOS systemd Linux。非 HiveOS 系统没有 `hive.service` / `os-core.service` 时会自动跳过；
+- 兼容常见显示管理器（`display-manager.service` 别名及 `sddm` / `gdm` / `gdm3` / `lightdm` / `lxdm` / `xdm`）和无显示管理器的服务器 / 矿机系统。使用其他显示管理器时，可在 `cmp90hx-defer-hive-services.sh` 的 `drm_holder_units` 列表中自行补充对应单元名；
 - 所有复位操作固定为 PCIe `bus` reset，不使用 FLR 回退；
 - 不支持专有 NVIDIA 内核模块、其他驱动版本、其他 GPU 型号或 Secure Boot 已启用且未自行签名的环境；
 - 请勿在引导候选驱动尚未完成初始化时运行 `nvidia-smi` 或让其他程序占用 GPU。服务会在完成后才恢复普通 GPU 使用方。

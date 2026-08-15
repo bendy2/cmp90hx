@@ -186,6 +186,14 @@ bus_reset_all || { log 'FAIL cannot perform second bus reset after selector step
 sleep 8
 clear_overrides
 modprobe nvidia
+# Reload nvidia_drm so nvidia_drm.modeset=1 takes effect after the bootstrap.
+# fbdev=0 skips framebuffer creation, which otherwise triggers a "Cannot find
+# any crtc" probe failure on this displayless GPU and causes the DRM core to
+# immediately tear the module back down. With fbdev=0 the render node
+# (renderD128) is still created, which is what the display stack needs for the
+# efficient DMA-buf copy-back path.
+modprobe nvidia_drm modeset=1 fbdev=0 2>/dev/null || \
+    modprobe nvidia_drm 2>/dev/null || true
 bind_stock_gpus || { log 'FAIL could not bind all GPUs to stock driver'; exit 1; }
 wait_all_cmp90_gpus || { log 'FAIL stock handoff did not enumerate every CMP90HX GPU'; exit 1; }
 log "PASS target=${target} direct selector write completed; stock handoff has every CMP90HX GPU"

@@ -1,12 +1,23 @@
 [Unit]
 Description=CMP90HX persistent compute bootstrap before GPU consumers
-After=local-fs.target systemd-modules-load.service
-Before=multi-user.target graphical.target display-manager.service hive.service os-core.service hivex.service hive-watchdog.service nvidia-persistenced.service
-Conflicts=display-manager.service
+# The bootstrap unloads and reloads the whole nvidia module chain, which needs
+# every NVIDIA device fd closed. Ordering before the mining stack and
+# nvidia-persistenced keeps those out of the window.
+# The display manager is deliberately NOT ordered behind this unit and must
+# never conflict with it: doing either would hold the graphical login hostage
+# for the entire (minutes-long) bootstrap and make "systemctl restart
+# display-manager" hang until the bootstrap completes. defer-services.sh
+# instead waits for an enabled display manager to settle, then frees the
+# nvidia chain right before the batch; a display manager is stopped only if
+# it actually pins the chain (display driven by an NVIDIA card), and is
+# restored afterwards.
+After=local-fs.target systemd-modules-load.service plymouth-start.service
+Before=multi-user.target hive.service os-core.service hivex.service hive-watchdog.service nvidia-persistenced.service
 
 [Service]
 Type=oneshot
 Environment=CMP90_MIN_BOOT_SECONDS=15
+Environment=CMP90_DM_WAIT_SECONDS=30
 Environment=CMP90_FIRST_CANDIDATE_SETTLE_SECONDS=2
 Environment=CMP90_SUBSEQUENT_CANDIDATE_SETTLE_SECONDS=2
 ExecStart=/usr/local/lib/cmp90hx-persistent/defer-services.sh
