@@ -9,10 +9,19 @@ readonly status="${CMP90_DEFER_STATUS_FILE:-/run/cmp90hx-persistent.status}"
 readonly min_boot_seconds="${CMP90_MIN_BOOT_SECONDS:-0}"
 readonly -a deferred_units=(hive.service os-core.service)
 # Units that may hold an nvidia_drm fd under nvidia_drm.modeset=1 and must be
-# stopped before the V67 bootstrap can unload the nvidia module chain. These are
-# NOT restored by us; systemd restarts display-manager / plymouth-quit on its
-# own once cmp90hx-persistent.service completes.
-readonly -a drm_holder_units=(display-manager.service plymouth-quit.service)
+# stopped before the V67 bootstrap can unload the nvidia module chain.
+# display-manager.service is the standard alias on most distributions; the
+# concrete names cover distros without the alias. Anything stopped here is
+# restarted by restore_services once the batch finishes. During a normal boot
+# none of these has started yet (the unit orders itself Before= them), so this
+# loop is a no-op; it only matters when the service is re-run manually while a
+# desktop session is already up.
+readonly -a drm_holder_units=(
+    display-manager.service
+    sddm.service gdm.service gdm3.service
+    lightdm.service lxdm.service xdm.service
+    plymouth-quit.service
+)
 declare -a restore_units=()
 
 log() {
@@ -119,14 +128,19 @@ trap restore_services EXIT HUP INT TERM
 
 # Under nvidia_drm.modeset=1, plymouth and the display manager open the DRM
 # device and pin nvidia_drm, which blocks the module unload the selector write
-# needs. Stop them here (systemd will restart display-manager afterwards
-# because cmp90hx-persistent.service runs Before=display-manager.service).
+# needs. If one is already running (manual re-run on a booted desktop, or a
+# distro that starts its display manager outside our ordering), stop it and
+# remember to bring it back after the batch; systemd never restarts a unit
+# that was stopped explicitly, so the restore is on us.
 for unit in "${drm_holder_units[@]}"; do
     unit_exists "${unit}" || continue
     if systemctl is-active --quiet "${unit}"; then
         log "stopping DRM holder ${unit} for nvidia module unload"
-        systemctl stop "${unit}" 2>/dev/null || \
+        if systemctl stop "${unit}"; then
+            restore_units+=("${unit}")
+        else
             log "WARN could not stop ${unit}; unload may fail"
+        fi
     fi
 done
 

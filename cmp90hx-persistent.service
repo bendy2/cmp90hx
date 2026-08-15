@@ -1,16 +1,19 @@
 [Unit]
 Description=CMP90HX persistent compute bootstrap before GPU consumers
 After=local-fs.target systemd-modules-load.service
-Before=multi-user.target graphical.target display-manager.service hive.service os-core.service hivex.service hive-watchdog.service nvidia-persistenced.service
-Conflicts=display-manager.service
 
-# With nvidia_drm.modeset=1, the DRM device is opened by plymouth (boot splash)
-# and by the display stack as soon as they start. Both hold nvidia_drm and block
-# the module unload that the V67 selector write requires. Force ordering so the
-# bootstrap runs strictly before either can grab the device.
+# With nvidia_drm.modeset=1 the DRM device is opened by plymouth (boot splash)
+# and by the display stack as soon as they start; both pin nvidia_drm and block
+# the module unload that the V67 selector write requires. Pure ordering is
+# sufficient: display-manager.service is the standard alias on most distros,
+# and the concrete unit names cover distros that lack the alias (systemd
+# ignores ordering against units that do not exist).
+# Never add Conflicts= on the display manager here: this unit stays
+# "active (exited)" after the bootstrap, so a conflict silently drops the
+# display manager's boot start job and the graphical login never comes up
+# until someone restarts it by hand.
 After=plymouth-start.service
-Before=plymouth-quit.service
-Conflicts=plymouth-quit.service
+Before=multi-user.target graphical.target plymouth-quit.service nvidia-persistenced.service hive.service os-core.service hivex.service hive-watchdog.service display-manager.service sddm.service gdm.service gdm3.service lightdm.service lxdm.service xdm.service
 
 [Service]
 Type=oneshot
