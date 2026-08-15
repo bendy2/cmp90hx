@@ -1,23 +1,23 @@
 [Unit]
 Description=CMP90HX persistent compute bootstrap before GPU consumers
-After=local-fs.target systemd-modules-load.service
-
-# With nvidia_drm.modeset=1 the DRM device is opened by plymouth (boot splash)
-# and by the display stack as soon as they start; both pin nvidia_drm and block
-# the module unload that the V67 selector write requires. Pure ordering is
-# sufficient: display-manager.service is the standard alias on most distros,
-# and the concrete unit names cover distros that lack the alias (systemd
-# ignores ordering against units that do not exist).
-# Never add Conflicts= on the display manager here: this unit stays
-# "active (exited)" after the bootstrap, so a conflict silently drops the
-# display manager's boot start job and the graphical login never comes up
-# until someone restarts it by hand.
-After=plymouth-start.service
-Before=multi-user.target graphical.target plymouth-quit.service nvidia-persistenced.service hive.service os-core.service hivex.service hive-watchdog.service display-manager.service sddm.service gdm.service gdm3.service lightdm.service lxdm.service xdm.service
+# The bootstrap unloads and reloads the whole nvidia module chain, which needs
+# every NVIDIA device fd closed. Ordering before the mining stack and
+# nvidia-persistenced keeps those out of the window.
+# The display manager is deliberately NOT ordered behind this unit and must
+# never conflict with it: doing either would hold the graphical login hostage
+# for the entire (minutes-long) bootstrap and make "systemctl restart
+# display-manager" hang until the bootstrap completes. defer-services.sh
+# instead waits for an enabled display manager to settle, then frees the
+# nvidia chain right before the batch; a display manager is stopped only if
+# it actually pins the chain (display driven by an NVIDIA card), and is
+# restored afterwards.
+After=local-fs.target systemd-modules-load.service plymouth-start.service
+Before=multi-user.target hive.service os-core.service hivex.service hive-watchdog.service nvidia-persistenced.service
 
 [Service]
 Type=oneshot
 Environment=CMP90_MIN_BOOT_SECONDS=15
+Environment=CMP90_DM_WAIT_SECONDS=30
 Environment=CMP90_FIRST_CANDIDATE_SETTLE_SECONDS=2
 Environment=CMP90_SUBSEQUENT_CANDIDATE_SETTLE_SECONDS=2
 ExecStart=/usr/local/lib/cmp90hx-persistent/defer-services.sh
